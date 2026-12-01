@@ -579,18 +579,21 @@ def test_llm_channel(
 ) -> TestLLMChannelResponse:
     """Validate and test one channel definition without writing `.env`."""
     try:
-        payload = service.test_llm_channel(
-            name=request.name,
-            protocol=request.protocol,
-            api_surface=request.api_surface,
-            base_url=request.base_url,
-            api_key=request.api_key,
-            models=request.models,
-            enabled=request.enabled,
-            timeout_seconds=request.timeout_seconds,
-            capability_checks=request.capability_checks,
-            use_saved_secret=request.use_saved_secret,
-        )
+        test_kwargs: dict = {
+            "name": request.name,
+            "protocol": request.protocol,
+            "api_surface": request.api_surface,
+            "base_url": request.base_url,
+            "api_key": request.api_key,
+            "models": request.models,
+            "enabled": request.enabled,
+            "timeout_seconds": request.timeout_seconds,
+            "capability_checks": request.capability_checks,
+            "use_saved_secret": request.use_saved_secret,
+        }
+        if request.extra_headers is not None:
+            test_kwargs["extra_headers"] = request.extra_headers
+        payload = service.test_llm_channel(**test_kwargs)
         return TestLLMChannelResponse.model_validate(payload)
     except (ValueError, TypeError) as exc:
         raise HTTPException(
@@ -671,15 +674,18 @@ def discover_llm_channel_models(
 ) -> DiscoverLLMChannelModelsResponse:
     """Discover models for one channel definition without writing `.env`."""
     try:
-        payload = service.discover_llm_channel_models(
-            name=request.name,
-            protocol=request.protocol,
-            base_url=request.base_url,
-            api_key=request.api_key,
-            models=request.models,
-            timeout_seconds=request.timeout_seconds,
-            use_saved_secret=request.use_saved_secret,
-        )
+        discover_kwargs: dict = {
+            "name": request.name,
+            "protocol": request.protocol,
+            "base_url": request.base_url,
+            "api_key": request.api_key,
+            "models": request.models,
+            "timeout_seconds": request.timeout_seconds,
+            "use_saved_secret": request.use_saved_secret,
+        }
+        if request.extra_headers is not None:
+            discover_kwargs["extra_headers"] = request.extra_headers
+        payload = service.discover_llm_channel_models(**discover_kwargs)
         return DiscoverLLMChannelModelsResponse.model_validate(payload)
     except (ValueError, TypeError) as exc:
         raise HTTPException(
@@ -724,5 +730,32 @@ def get_system_config_schema(
             detail={
                 "error": "internal_error",
                 "message": "Failed to load system configuration schema",
+            },
+        )
+
+
+@router.get(
+    "/doctor",
+    responses={
+        200: {"description": "Offline secret-redacted diagnostic report"},
+        500: {"description": "Internal server error", "model": ErrorResponse},
+    },
+    summary="Run offline system diagnostics (doctor)",
+    description="Evaluate config, LLM readiness, notification channels, storage writability, and watchlist safely with secrets redacted.",
+)
+def get_system_doctor_report() -> dict:
+    """Run offline read-only system doctor checks."""
+    from src.config import get_config
+    from src.services.doctor_service import run_doctor_diagnostics
+
+    try:
+        return run_doctor_diagnostics(get_config())
+    except Exception as exc:
+        logger.error("Failed to run system doctor diagnostics: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": "internal_error",
+                "message": "Failed to run system doctor diagnostics",
             },
         )

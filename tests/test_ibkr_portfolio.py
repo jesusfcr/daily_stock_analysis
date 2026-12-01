@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import logging
 import os
 import unittest
+from datetime import date
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -23,11 +25,13 @@ def _position(symbol, exchange, position="10", category="STK", currency="USD", d
     )
 
 
-def _statement(*rows, section=True):
+def _statement(*rows, section=True, to_date=None):
     body = f"<OpenPositions>{''.join(rows)}</OpenPositions>" if section else "<Trades />"
+    # Keep the statement period recent so the freshness guard does not reject it.
+    to_date = to_date or date.today().strftime("%Y%m%d")
     return (
         '<FlexQueryResponse queryName="test" type="AF"><FlexStatements count="1">'
-        '<FlexStatement accountId="U0000000" fromDate="20260101" toDate="20261117" period="YearToDate">'
+        f'<FlexStatement accountId="U0000000" fromDate="20260101" toDate="{to_date}" period="YearToDate">'
         f"{body}</FlexStatement></FlexStatements></FlexQueryResponse>"
     ).encode()
 
@@ -116,6 +120,41 @@ class IbkrFlexClientTest(unittest.TestCase):
         self.assertEqual(self._download(), SAMPLE_STATEMENT)
         self.assertEqual(self.sleeps[0], 10.0)
 
+    def test_retries_1001_error(self) -> None:
+        self.session.get.side_effect = [
+            _response(_flex_error("1001", "Please try again shortly.")),
+            _response(_send_ok()),
+            _response(SAMPLE_STATEMENT),
+        ]
+
+        self.assertEqual(self._download(), SAMPLE_STATEMENT)
+
+    def test_token_redactor_masks_log_record(self) -> None:
+        record = logging.LogRecord(
+            "urllib3", logging.DEBUG, __file__, 1,
+            f"... /SendRequest?t={TOKEN}&q=1712897", (), None,
+        )
+        flex._token_redactor.set_token(TOKEN)
+        self.assertTrue(flex._token_redactor.filter(record))
+        self.assertNotIn(TOKEN, record.getMessage())
+        self.assertIn("<redacted>", record.getMessage())
+
+    def test_token_redactor_masks_connectionpool_record(self) -> None:
+        flex._token_redactor.set_token(TOKEN)
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        logger = logging.getLogger("urllib3.connectionpool")
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(handler)
+        try:
+            logger.debug("Starting new HTTPS connection .../SendRequest?t=%s&q=1712897", TOKEN)
+        finally:
+            logger.removeHandler(handler)
+        self.assertEqual(len(records), 1)
+        self.assertNotIn(TOKEN, records[0].getMessage())
+        self.assertIn("<redacted>", records[0].getMessage())
+
     def test_non_retryable_error_fails_without_retry(self) -> None:
         self.session.get.side_effect = [_response(_flex_error("1015", "Token is invalid."))]
 
@@ -171,8 +210,8 @@ class IbkrOpenPositionParserTest(unittest.TestCase):
     def test_keeps_supported_long_stock_holdings(self) -> None:
         codes, skipped = service.parse_open_position_codes(SAMPLE_STATEMENT)
 
-        self.assertEqual(codes, ["AAPL", "BRK.B", "QQQM", "HK00700", "7203.T"])
-        self.assertEqual(skipped, ["SAN@BM", "AI@SBF"])
+        self.assertEqual(codes, ["AAPL", "QQQM", "HK00700", "7203.T"])
+        self.assertEqual(skipped, ["BRK B@NYSE", "SAN@BM", "AI@SBF"])
 
     def test_merges_multiple_statements(self) -> None:
         one = _statement(_position("AAPL", "NASDAQ")).decode()
@@ -192,6 +231,27 @@ class IbkrOpenPositionParserTest(unittest.TestCase):
     def test_missing_open_positions_section_fails(self) -> None:
         with self.assertRaisesRegex(IbkrPortfolioError, "Open Positions"):
             service.parse_open_position_codes(_statement(section=False))
+
+    def _position_without(self, attribute: str) -> bytes:
+        attrs = {
+            "accountId": "U0000000",
+            "assetCategory": "STK",
+            "symbol": "AAPL",
+            "listingExchange": "NASDAQ",
+            "currency": "USD",
+            "position": "10",
+        }
+        attrs.pop(attribute)
+        row = "<OpenPosition " + " ".join(f'{k}="{v}"' for k, v in attrs.items()) + " />"
+        return _statement(row)
+
+    def test_missing_asset_category_field_fails(self) -> None:
+        with self.assertRaisesRegex(IbkrPortfolioError, "assetCategory"):
+            service.parse_open_position_codes(self._position_without("assetCategory"))
+
+    def test_missing_listing_exchange_field_fails(self) -> None:
+        with self.assertRaisesRegex(IbkrPortfolioError, "listingExchange"):
+            service.parse_open_position_codes(self._position_without("listingExchange"))
 
     def test_invalid_stock_rows_fail_the_whole_parse(self) -> None:
         cases = {
@@ -215,6 +275,35 @@ class IbkrPortfolioLoaderTest(unittest.TestCase):
                 service.load_ibkr_stock_codes()
             download.assert_not_called()
 
+    def test_rejects_stale_statement_period(self) -> None:
+        stale = (
+            '<FlexQueryResponse queryName="t" type="AF"><FlexStatements count="1">'
+            '<FlexStatement accountId="U" fromDate="20260101" toDate="20260131" period="MonthToDate">'
+            f'<OpenPositions>{_position("AAPL", "NASDAQ")}</OpenPositions>'
+            '</FlexStatement></FlexStatements></FlexQueryResponse>'
+        ).encode()
+        env = {"IBKR_FLEX_TOKEN": TOKEN, "IBKR_FLEX_QUERY_ID": "1712897"}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            service, "download_flex_statement", return_value=stale
+        ), self.assertRaisesRegex(IbkrPortfolioError, "不是最新"):
+            service.load_ibkr_stock_codes()
+
+    def test_rejects_stale_statement_among_multiple(self) -> None:
+        today = date.today().strftime("%Y%m%d")
+        fresh_and_stale = (
+            '<FlexQueryResponse queryName="t" type="AF"><FlexStatements count="2">'
+            f'<FlexStatement accountId="U" fromDate="20260101" toDate="{today}" period="YearToDate">'
+            f'<OpenPositions>{_position("AAPL", "NASDAQ")}</OpenPositions></FlexStatement>'
+            '<FlexStatement accountId="U" fromDate="20260101" toDate="20260131" period="MonthToDate">'
+            f'<OpenPositions>{_position("AAPL", "NASDAQ")}</OpenPositions></FlexStatement>'
+            '</FlexStatements></FlexQueryResponse>'
+        ).encode()
+        env = {"IBKR_FLEX_TOKEN": TOKEN, "IBKR_FLEX_QUERY_ID": "1712897"}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            service, "download_flex_statement", return_value=fresh_and_stale
+        ), self.assertRaisesRegex(IbkrPortfolioError, "不是最新"):
+            service.load_ibkr_stock_codes()
+
     def test_loads_codes_from_configured_query(self) -> None:
         env = {"IBKR_FLEX_TOKEN": f" {TOKEN} ", "IBKR_FLEX_QUERY_ID": "1712897"}
         with patch.dict(os.environ, env, clear=True), patch.object(
@@ -223,9 +312,10 @@ class IbkrPortfolioLoaderTest(unittest.TestCase):
             codes = service.load_ibkr_stock_codes()
 
         download.assert_called_once_with(TOKEN, "1712897")
-        self.assertEqual(codes, ["AAPL", "BRK.B", "QQQM", "HK00700", "7203.T"])
+        self.assertEqual(codes, ["AAPL", "QQQM", "HK00700", "7203.T"])
         log_text = "\n".join(captured.output)
         self.assertIn("SAN@BM", log_text)
+        self.assertIn("BRK B@NYSE", log_text)
         self.assertNotIn(TOKEN, log_text)
 
     def test_broker_errors_share_one_base_class(self) -> None:
@@ -236,3 +326,31 @@ class IbkrPortfolioLoaderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IbkrStatementFreshnessTest(unittest.TestCase):
+    def _statement_with_to_date(self, to_date: date) -> bytes:
+        return (
+            '<FlexQueryResponse queryName="t" type="AF"><FlexStatements count="1">'
+            f'<FlexStatement accountId="U" fromDate="20260101" toDate="{to_date.strftime("%Y%m%d")}" period="YTD">'
+            f'<OpenPositions>{_position("AAPL", "NASDAQ")}</OpenPositions>'
+            "</FlexStatement></FlexStatements></FlexQueryResponse>"
+        ).encode()
+
+    def test_accepts_statement_ending_on_the_latest_trading_day(self) -> None:
+        # The expected boundary already accounts for weekends/holidays, so a
+        # correctly configured "last business day" query must pass even after a
+        # long market break.
+        from datetime import timedelta
+        from src.brokers.ibkr import portfolio as pmod
+
+        expected = pmod._latest_us_trading_day_on_or_before(date.today() - timedelta(days=1))
+        pmod._validate_statement_freshness(self._statement_with_to_date(expected))
+
+    def test_rejects_month_old_statement(self) -> None:
+        from datetime import timedelta
+        from src.brokers.ibkr import portfolio as pmod
+
+        stale = date.today() - timedelta(days=40)
+        with self.assertRaisesRegex(IbkrPortfolioError, "不是最新"):
+            pmod._validate_statement_freshness(self._statement_with_to_date(stale))

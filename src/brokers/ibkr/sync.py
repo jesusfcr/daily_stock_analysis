@@ -14,11 +14,16 @@ import argparse
 import json
 import logging
 import os
-from datetime import date, timedelta
-from typing import Dict, List, Optional, Tuple
+from datetime import date, time, timedelta
+from typing import Dict, List, Optional, Set, Tuple
 
 from src.brokers.ibkr.flex import IbkrPortfolioError, download_flex_statement
-from src.brokers.ibkr.statement import StatementParseResult, TradeRecord, parse_statement
+from src.brokers.ibkr.statement import (
+    NOTE_MARKER,
+    StatementParseResult,
+    TradeRecord,
+    parse_statement,
+)
 from src.services.portfolio_service import (
     PortfolioConflictError,
     PortfolioOversellError,
@@ -47,22 +52,34 @@ def _chunk_windows(since: date, to_date: date) -> List[Tuple[str, str]]:
 
 
 def _resolve_account_id(service: PortfolioService, account_id: Optional[int]) -> int:
-    if account_id is not None:
-        return int(account_id)
-
     accounts = service.list_accounts(include_inactive=False)
     if not accounts:
         raise IbkrPortfolioError("没有可用的持仓账户，请先创建 IBKR 账户")
-    if len(accounts) == 1:
-        return int(accounts[0]["id"])
 
+    # Match by broker BEFORE any shortcut: a sole active account may belong to
+    # another broker (e.g. Futu), and an explicit --account-id may point at one
+    # by mistake. Both would silently mix two brokers' positions and cash.
     ibkr_accounts = [
         a for a in accounts if (a.get("broker") or "").strip().lower() == "ibkr"
     ]
+
+    if account_id is not None:
+        requested = int(account_id)
+        if not any(int(a["id"]) == requested for a in ibkr_accounts):
+            raise IbkrPortfolioError(
+                f"--account-id={requested} 不是 broker=IBKR 的活跃账户；"
+                "IBKR 同步只允许写入 IBKR 账本，避免与其他券商的持仓和现金混记"
+            )
+        return requested
+
     if len(ibkr_accounts) == 1:
         return int(ibkr_accounts[0]["id"])
+    if len(ibkr_accounts) > 1:
+        raise IbkrPortfolioError(
+            "存在多个 IBKR 持仓账户，请用 --account-id 指定目标账户"
+        )
     raise IbkrPortfolioError(
-        "存在多个持仓账户，请用 --account-id 指定目标账户"
+        "没有 broker=IBKR 的持仓账户，请先创建 IBKR 账户，或用 --account-id 显式指定目标账户"
     )
 
 
@@ -108,9 +125,27 @@ def _download_and_parse(
     return merged
 
 
-def _trade_sort_key(record: TradeRecord) -> Tuple[date, int]:
+def _is_unrepresentable_short(record: TradeRecord) -> bool:
+    """True for executions the long-only ledger cannot represent.
+
+    A BUY marked "C" closes a short and a SELL marked "O" opens one; booking
+    either would create a phantom long or silently change a residual long.
+    """
+    return (record.open_close == "C" and record.side == "buy") or (
+        record.open_close == "O" and record.side == "sell"
+    )
+
+
+def _trade_sort_key(record: TradeRecord) -> Tuple[date, time, int]:
+    """Order trades by execution time, with the trade id only as a tie-break.
+
+    ``trade_uid`` is not a time sequence (it is a numeric id that IBKR may emit
+    in any order within a day), so using it as the primary key let a sell be
+    committed before the buy it closes, which the ledger reports as an oversell
+    and then excludes for the rest of the run.
+    """
     uid_int = int(record.trade_uid) if record.trade_uid.isdigit() else 0
-    return (record.trade_date, uid_int)
+    return (record.trade_date, record.trade_time, uid_int)
 
 
 def sync_ibkr_portfolio(
@@ -119,9 +154,13 @@ def sync_ibkr_portfolio(
     since: Optional[date] = None,
     dry_run: bool = False,
 ) -> Dict[str, object]:
-    """Download and commit the IBKR Flex statement into the ledger."""
-    service = PortfolioService()
-    resolved_account_id = _resolve_account_id(service, account_id)
+    """Download and commit the IBKR Flex statement into the ledger.
+
+    ``dry_run`` never touches the database: it resolves credentials, downloads
+    and parses the statement, then reports what it would import. Constructing
+    ``PortfolioService`` initializes the database and runs the ledger
+    migrations, so that step is skipped entirely for a preview.
+    """
     token, query_id = _resolve_credentials()
 
     parsed = _download_and_parse(
@@ -129,6 +168,12 @@ def sync_ibkr_portfolio(
     )
 
     trades = sorted(parsed.trades, key=_trade_sort_key)
+
+    if dry_run:
+        resolved_account_id: Optional[int] = account_id
+    else:
+        service = PortfolioService()
+        resolved_account_id = _resolve_account_id(service, account_id)
 
     summary: Dict[str, object] = {
         "account_id": resolved_account_id,
@@ -145,35 +190,79 @@ def sync_ibkr_portfolio(
         "skipped_cash_count": len(parsed.skipped_cash),
         "skipped_corporate_actions": parsed.skipped_corporate_actions[:20],
         "skipped_corporate_actions_count": len(parsed.skipped_corporate_actions),
+        "trades_skipped_unbalanced": 0,
         "errors": [],
     }
 
-    for record in trades:
-        if dry_run:
+    blocked_symbols: Set[str] = set()
+
+    if dry_run:
+        for record in trades:
+            if _is_unrepresentable_short(record):
+                summary["trades_skipped_unbalanced"] += 1
+                continue
             summary["trades_inserted"] += 1
-            continue
-        try:
-            service.record_trade(
+    else:
+        # The conflict check and every insert share one write transaction, so a
+        # concurrent writer (Portfolio API / CSV / Futu) cannot commit a same-day
+        # row between the check and this batch: SQLite serializes writers at
+        # BEGIN IMMEDIATE.
+        with service.portfolio_write_session() as session:
+            pending = [
+                record
+                for record in trades
+                if not service.has_trade_uid_in_session(
+                    session=session,
+                    account_id=resolved_account_id,
+                    trade_uid=record.trade_uid,
+                )
+            ]
+            conflicts = service.find_same_day_trade_conflicts_in_session(
+                session=session,
                 account_id=resolved_account_id,
-                symbol=record.symbol,
-                trade_date=record.trade_date,
-                side=record.side,
-                quantity=record.quantity,
-                price=record.price,
-                fee=record.fee,
-                tax=record.tax,
-                market=record.market,
-                currency=record.currency,
-                trade_uid=record.trade_uid,
-                note="ibkr_flex",
+                wanted=[(record.symbol, record.trade_date) for record in pending],
             )
-            summary["trades_inserted"] += 1
-        except PortfolioConflictError:
-            summary["trades_duplicate"] += 1
-        except PortfolioOversellError as exc:
-            summary["errors"].append(f"oversell {record.symbol}@{record.trade_date}: {exc}")
-        except Exception as exc:  # defensive: one bad row must not abort the sync
-            summary["errors"].append(f"trade {record.symbol}: {exc}")
+            if conflicts:
+                listed = ", ".join(f"{symbol}@{day.isoformat()}" for symbol, day in conflicts[:5])
+                more = f" (+{len(conflicts) - 5} more)" if len(conflicts) > 5 else ""
+                raise IbkrPortfolioError(
+                    "IBKR 同步拒绝写入：账本已存在同日成交，无法保证同日成交顺序（"
+                    f"{listed}{more}）。请先清理这些同日的本地成交记录，或分批导入"
+                )
+            for record in trades:
+                if _is_unrepresentable_short(record):
+                    summary["trades_skipped_unbalanced"] += 1
+                    continue
+                if record.symbol in blocked_symbols:
+                    # After an oversell (or an unrepresentable short cover), stop
+                    # importing the symbol's later executions in this run.
+                    summary["trades_skipped_unbalanced"] += 1
+                    continue
+                try:
+                    service.record_trade_in_session(
+                        session=session,
+                        account_id=resolved_account_id,
+                        symbol=record.symbol,
+                        trade_date=record.trade_date,
+                        side=record.side,
+                        quantity=record.quantity,
+                        price=record.price,
+                        fee=record.fee,
+                        tax=record.tax,
+                        market=record.market,
+                        currency=record.currency,
+                        trade_uid=record.trade_uid,
+                        note=NOTE_MARKER,
+                    )
+                    summary["trades_inserted"] += 1
+                except PortfolioConflictError:
+                    summary["trades_duplicate"] += 1
+                except PortfolioOversellError as exc:
+                    blocked_symbols.add(record.symbol)
+                    summary["errors"].append(f"oversell {record.symbol}@{record.trade_date}: {exc}")
+                except Exception as exc:  # defensive: one bad row must not abort the sync
+                    logger.exception("IBKR trade import failed for %s", record.symbol)
+                    summary["errors"].append(f"trade {record.symbol}: {exc}")
 
     for record in parsed.cash_events:
         if dry_run:
@@ -193,11 +282,12 @@ def sync_ibkr_portfolio(
         except PortfolioConflictError:
             summary["cash_duplicate"] += 1
         except Exception as exc:  # defensive
+            logger.exception("IBKR cash import failed for %s", record.source_uid)
             summary["errors"].append(f"cash {record.source_uid}: {exc}")
 
     summary["errors"] = summary["errors"][:20]  # type: ignore[assignment]
     logger.info(
-        "IBKR 同步完成: account=%s dry_run=%s trades=%s(inserted)/%s(dup)/%s(skip) "
+        "IBKR sync finished: account=%s dry_run=%s trades=%s(inserted)/%s(dup)/%s(skip) "
         "cash=%s(inserted)/%s(dup)/%s(skip) ca_skip=%s errors=%s",
         resolved_account_id,
         dry_run,
@@ -274,7 +364,7 @@ def refresh_held_position_prices(
             logger.warning("refresh daily price failed for %s: %s", code, exc)
             failed.append(code)
     logger.info(
-        "持仓日线刷新完成: refreshed=%d/%d failed=%s",
+        "Held-position price refresh finished: refreshed=%d/%d failed=%s",
         len(refreshed),
         len(symbols),
         ",".join(failed) or "none",
@@ -284,6 +374,11 @@ def refresh_held_position_prices(
 
 def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    # Load .env / ENV_FILE exactly like main.py, otherwise a source install that
+    # configures the Flex credentials in .env cannot run this entry point.
+    from src.config import setup_env
+
+    setup_env()
     args = _parse_args(argv)
     since = date.fromisoformat(args.since) if args.since else None
     summary = sync_ibkr_portfolio(account_id=args.account_id, since=since, dry_run=args.dry_run)

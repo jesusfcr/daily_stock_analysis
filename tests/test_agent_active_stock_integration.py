@@ -209,6 +209,7 @@ def test_convergence_builtin_asset_contracts_match_actual_factory():
         "get_stock_info": ("stock",), "get_capital_flow": ("stock",),
         "analyze_trend": ("stock", "index"), "calculate_ma": ("stock", "index"),
         "get_volume_analysis": ("stock", "index"), "analyze_pattern": ("stock", "index"),
+        "calculate_quant_factors": ("stock", "index"),
         "search_stock_news": ("stock", "index"), "search_comprehensive_intel": ("stock", "index"),
         "get_stock_backtest_summary": ("stock",),
     }
@@ -430,7 +431,7 @@ def test_convergence_targets_do_not_mix_across_real_tool_threads(chat_stock_inde
                        {"canonical": "sh000001", "type": "index", "code": "sh000001"}]
 
 
-@pytest.mark.parametrize("tool_name", ["get_daily_history", "analyze_trend", "calculate_ma", "get_volume_analysis", "analyze_pattern"])
+@pytest.mark.parametrize("tool_name", ["get_daily_history", "analyze_trend", "calculate_ma", "get_volume_analysis", "analyze_pattern", "calculate_quant_factors"])
 def test_convergence_analysis_family_reads_only_bound_index_cache(db, chat_stock_index, monkeypatch, tool_name):
     from datetime import date, timedelta
     import pandas as pd
@@ -1275,8 +1276,6 @@ def test_actual_multi_api_general_question_keeps_null_and_real_guard_denies_gues
     assert [row["role"] for row in current["messages"]] == ["user", "assistant"]
 
 
-
-
 @pytest.mark.parametrize("old_state_table", [False, True, "partial"])
 def test_chat_schema_database_default_supports_old_shape_insert(tmp_path, old_state_table):
     path = tmp_path / "upgrade.db"
@@ -1809,7 +1808,8 @@ def test_real_daily_history_read_keeps_guard_identity(db, monkeypatch, token, ch
     if expected_price is None:
         # A registry mutation after the common boundary cannot reclassify this
         # call. A missing index cache uses the frozen index provider target.
-        assert result[2] is True
+        assert result[2] is False
+        assert payload["error"] == "No historical data available for sh000001"
         assert external_calls[0][1]["analysis_target"].canonical_id == "sh000001"
     else:
         assert result[2] is True
